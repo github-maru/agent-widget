@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
 $src = Join-Path $PSScriptRoot 'AgentWidget.cs'
+$logo = Join-Path $PSScriptRoot 'OpenAIBlossom.png'
 $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 if (-not (Test-Path (Join-Path $fw 'csc.exe'))) { $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319' }
 $csc = Join-Path $fw 'csc.exe'
@@ -22,7 +23,7 @@ Get-Process -Name AgentWidget -ErrorAction SilentlyContinue | Stop-Process -Forc
 Start-Sleep -Milliseconds 600
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$exe" `
     /reference:System.Management.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
-    $src
+    "/resource:$logo,AgentWidget.OpenAIBlossom.png" $src
 if ($LASTEXITCODE -ne 0) {
     Write-Host ''
     Write-Host '编译失败。请把上面的报错截图发到 GitHub Issues。' -ForegroundColor Red
@@ -37,6 +38,6 @@ Write-Host '3/3 启动小组件…'
 Start-Process -FilePath $exe
 
 Write-Host ''
-Write-Host '安装完成。桌面右上角会出现小组件：按住可以拖动，右键可以刷新或退出。' -ForegroundColor Green
+Write-Host '安装完成。桌面右上角会出现小组件：按住可以拖动，右键可以刷新、置顶或退出。' -ForegroundColor Green
 Write-Host '没装任何 agent、只想看效果：双击“演示数据.bat”。'
 Write-Host '圆环一直显示“—”的话，双击文件夹里的“排查问题.bat”，把弹出的日志发到 GitHub Issues。'

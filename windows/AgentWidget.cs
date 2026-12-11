@@ -1,12 +1,13 @@
-// Agent 额度小组件 · Windows 版
+﻿// Agent 额度小组件 · Windows 版
 // 把 Claude / Gemini（Antigravity）/ ChatGPT（Codex）的剩余额度画成苹果电量风格的圆环，贴在桌面上。
 //
-// 单文件，用 Windows 自带的 .NET Framework 4 编译器（csc.exe）编译，不需要装 Visual Studio 或 Python。
+// 用 Windows 自带的 .NET Framework 4 编译器（csc.exe）编译，不需要装 Visual Studio 或 Python。
 // 只用 C# 5 语法，因为系统自带的 csc 只支持到 C# 5。
 //
 // 三个查询接口都是非官方的（没有公开文档），随时可能失效，失效时圆环显示“—”，程序不会崩。
 //   Claude：读取 %USERPROFILE%\.claude\.credentials.json 里的登录令牌，查询 api.anthropic.com/api/oauth/usage
 //   Codex ：读取 %USERPROFILE%\.codex\auth.json（或凭据管理器里的 Codex Auth），查询 chatgpt.com/backend-api/wham/usage
+//   agy Claude：调用 agy usage --json，读取 Claude 和 GPT 共享的配额
 //   Gemini：找到本机正在运行的 Antigravity 本地服务，只连 127.0.0.1，不对外发请求
 // 令牌只在内存里用，不写盘、不打印；只读不改，不刷新令牌。
 //
@@ -268,7 +269,7 @@ namespace AgentWidget
             return m + "分后";
         }
 
-        public static string RunProcess(string exe, string args, string stdin, int timeoutMs, out int exitCode)
+        public static string RunProcess(string exe, string args, string stdin, int timeoutMs, out int exitCode, string workingDirectory = null)
         {
             exitCode = -1;
             var psi = new ProcessStartInfo(exe, args);
@@ -278,6 +279,7 @@ namespace AgentWidget
             psi.RedirectStandardError = true;
             psi.RedirectStandardInput = stdin != null;
             psi.StandardOutputEncoding = Encoding.UTF8;
+            if (workingDirectory != null) psi.WorkingDirectory = workingDirectory;
             using (var p = Process.Start(psi))
             {
                 if (stdin != null)
@@ -446,6 +448,7 @@ namespace AgentWidget
         const double ClaudeInterval = 120;   // Claude 接口每 2 分钟最多查一次（太频繁会被限流）
         const double GeminiInterval = 60;    // 本地服务每分钟最多查一次
         const double CodexInterval = 120;    // ChatGPT 接口每 2 分钟最多查一次
+        const double AgyInterval = 300;      // agy 命令每 5 分钟查一次
         const double Backoff = 600;          // 出错（如 429 / 401）后等 10 分钟再试
 
         public static bool Debug;
@@ -495,6 +498,7 @@ namespace AgentWidget
                 if (Due("gemini", GeminiInterval)) Safe("gemini", FetchGemini);
                 if (Due("codex", CodexInterval)) Safe("codex", FetchCodex);
                 Store.SyncICloud();
+                if (Due("agy", AgyInterval)) Safe("agy", FetchAgy);
             }
             finally
             {
@@ -701,6 +705,63 @@ namespace AgentWidget
             if (found == 0) { Log("codex: 返回里没有 rate_limit"); return; }
             Store.Save("codex.json", o);
             Log("codex: ok, plan " + Json.Get(data, "plan_type"));
+        }
+
+        // ---------------- agy（Claude 和 GPT 共享） ----------------
+        static string FindAgy()
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string installed = Path.Combine(localAppData, "agy", "bin", "agy.exe");
+            if (File.Exists(installed)) return installed;
+
+            return (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                .Select(dir => dir.Trim().Trim('"'))
+                .Where(Path.IsPathRooted)
+                .Select(dir => Path.Combine(dir, "agy.exe"))
+                .FirstOrDefault(File.Exists);
+        }
+
+        static Dictionary<string, object> ParseAgyQuota(object data)
+        {
+            var quota = new Dictionary<string, object>();
+            var groups = Json.Get(Json.Get(Json.Get(data, "command"), "data"), "groups") as List<object>;
+            if (groups == null) return quota;
+
+            foreach (object group in groups)
+            {
+                var buckets = Json.Get(group, "buckets") as List<object>;
+                if (buckets == null) continue;
+                foreach (object bucket in buckets)
+                {
+                    string id = Json.Str(Json.Get(bucket, "id"));
+                    if (id != "3p-5h" && id != "3p-weekly") continue;
+                    double? fraction = Json.Num(Json.Get(bucket, "remaining_fraction"));
+                    if (!(fraction >= 0 && fraction <= 1)) continue;
+
+                    var window = new Dictionary<string, object>();
+                    window["remaining_fraction"] = fraction.Value;
+                    double? reset = Util.IsoToEpoch(Json.Str(Json.Get(bucket, "reset_time")));
+                    if (reset > 0) window["reset_epoch"] = reset.Value;
+                    quota[id] = window;
+                }
+            }
+            return quota;
+        }
+
+        static void FetchAgy()
+        {
+            string agy = FindAgy();
+            int exitCode = -1;
+            string output = agy == null ? null : Util.RunProcess(agy, "usage --json", null, 25000, out exitCode, Store.Home);
+            object response = null;
+            if (exitCode == 0 && !string.IsNullOrWhiteSpace(output))
+            {
+                try { response = Json.Parse(output); }
+                catch (FormatException) { Log("agy: 额度输出的 JSON 格式有误"); }
+            }
+            var quota = ParseAgyQuota(response);
+            Store.Save("agy.json", new Dictionary<string, object> { { "source", "agy" }, { "updated", Util.Now() }, { "quota", quota } });
+            Log("agy: " + quota.Count + " 个额度周期，退出码 " + exitCode);
         }
 
         // ---------------- Gemini（Antigravity 本地服务） ----------------
@@ -959,13 +1020,13 @@ namespace AgentWidget
     // ===================== 圆环数据（逻辑同 Mac 版） =====================
     class Ring
     {
-        public string Id, Label, Sub, Icon;
+        public string Label, Sub, Icon;
         public double? Pct;   // 剩余百分比，null = 还没有数据
         public Color Color;
 
-        public Ring(string id, string label, string icon, double? pct, Color color, string sub)
+        public Ring(string label, string icon, double? pct, Color color, string sub)
         {
-            Id = id; Label = label; Icon = icon; Pct = pct; Color = color; Sub = sub;
+            Label = label; Icon = icon; Pct = pct; Color = color; Sub = sub;
         }
     }
 
@@ -973,139 +1034,116 @@ namespace AgentWidget
     {
         public static readonly Color Clay = Color.FromArgb(217, 120, 87);
         public static readonly Color GeminiBlue = Color.FromArgb(77, 140, 245);
+        public static readonly Color AgyLavender = Color.FromArgb(200, 162, 250);
         public static readonly Color CodexSilver = Color.FromArgb(219, 224, 235);
-        public static readonly Color Green = Color.FromArgb(48, 209, 89);
         public static readonly Color LowRed = Color.FromArgb(255, 69, 59);
 
-        static Ring ClaudeRing(Dictionary<string, object> c, string key, string label)
+        static Ring ClaudeRing(Dictionary<string, object> data, string key, string label)
         {
-            var w = Json.Get(c, key);
-            double? reset = Json.Num(Json.Get(w, "resets_at"));
-            double? used = Json.Num(Json.Get(w, "used_percentage"));
+            var window = Json.Get(data, key);
+            double? reset = Json.Num(Json.Get(window, "resets_at"));
+            double? used = Json.Num(Json.Get(window, "used_percentage"));
             double? pct = null;
             if (used != null) pct = (reset ?? double.MaxValue) < Util.Now() ? 100 : Math.Max(0, 100 - used.Value);
-            return new Ring("c-" + key, label, "claude", pct, Clay, Util.Countdown(reset));
+            return new Ring(label, "claude", pct, Clay, Util.Countdown(reset));
         }
 
-        static Ring GeminiRing(Dictionary<string, object> g, string[] match, string label, string id)
+        static Ring QuotaRing(Dictionary<string, object> data, string key, string label, Color color)
         {
-            var quota = Json.Get(g, "quota") as Dictionary<string, object>;
-            double updated = Json.Num(Json.Get(g, "updated")) ?? 0;
-            double? pct = null, reset = null;
-            if (quota != null)
+            var bucket = Json.Get(Json.Get(data, "quota"), key);
+            double? pct = Json.Num(Json.Get(bucket, "remaining_fraction")) * 100;
+            double? reset = Json.Num(Json.Get(bucket, "reset_epoch"))
+                ?? Util.IsoToEpoch(Json.Str(Json.Get(bucket, "reset_time")));
+            if (reset == null)
             {
-                var keys = quota.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
-                string pick = keys.FirstOrDefault(k => k.ToLowerInvariant().Contains("gemini") && match.Any(m => k.ToLowerInvariant().Contains(m)))
-                    ?? keys.FirstOrDefault(k => match.Any(m => k.ToLowerInvariant().Contains(m)));
-                if (pick != null)
-                {
-                    var b = quota[pick];
-                    var f = Json.Num(Json.Get(b, "remaining_fraction"));
-                    if (f != null) pct = f.Value * 100;
-                    reset = Json.Num(Json.Get(b, "reset_epoch"))
-                        ?? Util.IsoToEpoch(Json.Str(Json.Get(b, "reset_time")));
-                    if (reset == null)
-                    {
-                        var r = Json.Num(Json.Get(b, "reset_in_seconds"));
-                        if (r != null) reset = updated + r.Value;
-                    }
-                    // 本地服务偶尔给出已经过去的重置时间，这时以剩余比例为准，只是不显示倒计时
-                    if (reset != null && reset.Value < Util.Now()) reset = null;
-                }
+                double? offset = Json.Num(Json.Get(bucket, "reset_in_seconds"));
+                double? updated = Json.Num(Json.Get(data, "updated"));
+                reset = updated + offset;
             }
-            return new Ring(id, label, "gemini", pct, GeminiBlue, Util.Countdown(reset));
+            if (pct == null || reset < Util.Now()) reset = null;
+            return new Ring(label, "gemini", pct, color, Util.Countdown(reset));
         }
 
-        static Ring CodexRing(Dictionary<string, object> x, string key, string label)
+        static Ring CodexRing(Dictionary<string, object> data, string key, string label)
         {
-            var w = Json.Get(x, key);
-            double? used = Json.Num(Json.Get(w, "used_percentage"));
+            var window = Json.Get(data, key);
+            double? used = Json.Num(Json.Get(window, "used_percentage"));
             if (used == null) return null;
-            double? reset = Json.Num(Json.Get(w, "resets_at"));
+            double? reset = Json.Num(Json.Get(window, "resets_at"));
             double pct = (reset ?? double.MaxValue) < Util.Now() ? 100 : Math.Max(0, 100 - used.Value);
-            return new Ring("x-" + key, label, "codex", pct, CodexSilver, Util.Countdown(reset));
+            return new Ring(label, "codex", pct, CodexSilver, Util.Countdown(reset));
         }
 
-        // 显示哪几家：%USERPROFILE%\.agent-widget\config.json 写 {"show": ["pc", "claude", "codex"]} 可以手动指定（按写的顺序）；
-        // 没有这个文件就自动：哪家有数据显示哪家，再加上电脑电量。一家数据都没有（刚装好）就三家都显示“—”。
+        // config.json 的 show 可指定提供商和顺序，例如 ["gemini", "agy", "codex"]。
         public static List<Ring> Build()
         {
             var claudeData = Store.Load("claude.json");
             var geminiData = Store.Load("gemini.json");
+            var agyData = Store.Load("agy.json");
             var codexData = Store.Load("codex.json");
 
             var claude = new List<Ring> { ClaudeRing(claudeData, "five_hour", "Claude 5h"), ClaudeRing(claudeData, "seven_day", "Claude 7天") };
             var gemini = new List<Ring> {
-                GeminiRing(geminiData, new[] { "5h", "five" }, "Gemini 5h", "g-5h"),
-                GeminiRing(geminiData, new[] { "week", "7d" }, "Gemini 周", "g-week") };
-            var codexReal = new List<Ring> { CodexRing(codexData, "five_hour", "Codex 5h"), CodexRing(codexData, "weekly", "Codex 周") }
+                QuotaRing(geminiData, "gemini-5h", "Gemini 5h", GeminiBlue),
+                QuotaRing(geminiData, "gemini-weekly", "Gemini 周", GeminiBlue) };
+            var agy = new List<Ring> {
+                QuotaRing(agyData, "3p-5h", "agy Claude 5h", AgyLavender),
+                QuotaRing(agyData, "3p-weekly", "agy Claude 周", AgyLavender) };
+            var codex = new List<Ring> { CodexRing(codexData, "five_hour", "Codex 5h"), CodexRing(codexData, "weekly", "Codex 周") }
                 .Where(r => r != null).ToList();
-            var codex = codexReal.Count > 0 ? codexReal : new List<Ring> {
-                new Ring("x-five_hour", "Codex 5h", "codex", null, CodexSilver, ""),
-                new Ring("x-weekly", "Codex 周", "codex", null, CodexSilver, "") };
+            if (codex.Count == 0)
+            {
+                codex.Add(new Ring("Codex 5h", "codex", null, CodexSilver, ""));
+                codex.Add(new Ring("Codex 周", "codex", null, CodexSilver, ""));
+            }
 
-            var groups = new Dictionary<string, List<Ring>>();
-            groups["claude"] = claude;
-            groups["gemini"] = gemini;
-            groups["codex"] = codex;
-            var has = new Dictionary<string, bool>();
-            has["claude"] = claude.Any(r => r.Pct != null);
-            has["gemini"] = gemini.Any(r => r.Pct != null);
-            has["codex"] = codexReal.Count > 0;
-            var all = new[] { "claude", "gemini", "codex" };
+            var groups = new Dictionary<string, List<Ring>> {
+                { "claude", claude }, { "gemini", gemini }, { "agy", agy }, { "codex", codex } };
+            var all = new[] { "claude", "gemini", "agy", "codex" };
 
-            var want = new List<string>();
             var show = Json.Get(Store.Load("config.json"), "show") as List<object>;
-            if (show != null) foreach (object s in show) if (s is string) want.Add(((string)s).ToLowerInvariant());
-            var order = want.Where(k => groups.ContainsKey(k)).ToList();
-            bool showPc = want.Contains("pc") || want.Contains("mac") || want.Contains("device");
-            if (order.Count == 0 && !showPc)
+            var order = (show ?? new List<object>()).OfType<string>().Select(name => name.ToLowerInvariant())
+                .Where(groups.ContainsKey).ToList();
+            if (order.Count == 0)
             {
-                showPc = true;
-                order = all.Where(k => has[k]).ToList();
-                if (order.Count == 0) order = all.ToList();
+                var available = new HashSet<string>(all.Where(k => groups[k].Any(r => r.Pct != null)));
+                order = all.Where(k => available.Count == 0 || k == "agy" || available.Contains(k)).ToList();
             }
 
-            var rings = new List<Ring>();
-            if (showPc)
-            {
-                try
-                {
-                    var ps = SystemInformation.PowerStatus;
-                    bool noBattery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0;
-                    if (!noBattery)   // 台式机没有电池，就不显示电量环
-                    {
-                        bool onAC = ps.PowerLineStatus == PowerLineStatus.Online;
-                        double? bat = ps.BatteryLifePercent <= 1 ? (double?)(ps.BatteryLifePercent * 100) : null;
-                        rings.Add(new Ring("pc", "电脑", onAC ? "bolt" : "pc", bat, Green, onAC ? "充电中" : ""));
-                    }
-                }
-                catch { }   // 读不到电池信息就不显示电量环
-            }
-            foreach (string k in order) rings.AddRange(groups[k]);
-            return rings;
+            return order.SelectMany(k => groups[k]).ToList();
         }
 
         public static List<Ring> Demo()
         {
             double now = Util.Now();
             return new List<Ring> {
-                new Ring("pc", "电脑", "bolt", 91, Green, "充电中"),
-                new Ring("c-five_hour", "Claude 5h", "claude", 82, Clay, Util.Countdown(now + 17 * 60)),
-                new Ring("c-seven_day", "Claude 7天", "claude", 18, Clay, Util.Countdown(now + 3 * 86400 + 10 * 3600)),
-                new Ring("g-5h", "Gemini 5h", "gemini", 100, GeminiBlue, Util.Countdown(now + 4 * 3600 + 59 * 60)),
-                new Ring("g-week", "Gemini 周", "gemini", 58, GeminiBlue, Util.Countdown(now + 2 * 86400 + 4 * 3600)),
-                new Ring("x-five_hour", "Codex 5h", "codex", 65, CodexSilver, Util.Countdown(now + 2 * 3600 + 9 * 60)),
-                new Ring("x-weekly", "Codex 周", "codex", 12, CodexSilver, Util.Countdown(now + 2 * 86400 + 23 * 3600)),
+                new Ring("Claude 5h", "claude", 82, Clay, Util.Countdown(now + 17 * 60)),
+                new Ring("Claude 7天", "claude", 18, Clay, Util.Countdown(now + 3 * 86400 + 10 * 3600)),
+                new Ring("Gemini 5h", "gemini", 100, GeminiBlue, Util.Countdown(now + 4 * 3600 + 59 * 60)),
+                new Ring("Gemini 周", "gemini", 58, GeminiBlue, Util.Countdown(now + 2 * 86400 + 4 * 3600)),
+                new Ring("agy Claude 5h", "gemini", 90, AgyLavender, ""),
+                new Ring("agy Claude 周", "gemini", 15, AgyLavender, Util.Countdown(now + 86400 + 8 * 3600)),
+                new Ring("Codex 5h", "codex", 65, CodexSilver, Util.Countdown(now + 2 * 3600 + 9 * 60)),
+                new Ring("Codex 周", "codex", 12, CodexSilver, Util.Countdown(now + 2 * 86400 + 23 * 3600)),
             };
         }
     }
 
-    // ===================== 画图（尺寸和 Mac 版一致） =====================
+    // ===================== 绘制圆环 =====================
     static class Renderer
     {
-        const float ColW = 64, Gap = 8, PadX = 16, PadY = 16, RingD = 54, LineW = 6, Radius = 24;
+        const float ColW = 96, Gap = 6, PadX = 16, PadY = 15, RingD = 54, LineW = 6, Radius = 24;
+        const float PercentH = 25, LabelH = 17, ResetH = 15;
+        static readonly Bitmap OpenAIBlossom = LoadOpenAIBlossom();
         static string fontName;
+
+        static Bitmap LoadOpenAIBlossom()
+        {
+            // OpenAI 的白色 Blossom 标志来自 https://openai.com/brand/。
+            using (var stream = typeof(Renderer).Assembly.GetManifestResourceStream("AgentWidget.OpenAIBlossom.png"))
+            using (var logo = new Bitmap(stream))
+                return new Bitmap(logo);
+        }
 
         static string FontName()
         {
@@ -1132,21 +1170,21 @@ namespace AgentWidget
         public static SizeF LogicalSize(List<Ring> rings)
         {
             int n = Math.Max(1, rings.Count);
-            bool sep = rings.Count > 1 && rings[0].Id == "pc";
-            float w = PadX * 2 + n * ColW + (n - 1) * Gap + (sep ? Gap + 0.5f : 0);
-            float h = PadY * 2 + RingD + 4 + 20 + 2 + 14 + 1 + 12;
+            float w = PadX * 2 + n * ColW + (n - 1) * Gap;
+            float h = PadY * 2 + RingD + 4 + PercentH + LabelH + ResetH;
             return new SizeF(w, h);
         }
 
         public static Bitmap Render(List<Ring> rings, float scale)
         {
             SizeF size = LogicalSize(rings);
-            var bmp = new Bitmap((int)Math.Ceiling(size.Width * scale), (int)Math.Ceiling(size.Height * scale), PixelFormat.Format32bppArgb);
+            var bmp = new Bitmap((int)Math.Ceiling(size.Width * scale), (int)Math.Ceiling(size.Height * scale), PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;   // 透明背景上不能用 ClearType
                 g.ScaleTransform(scale, scale);
 
@@ -1158,10 +1196,13 @@ namespace AgentWidget
                 }
 
                 string fn = FontName();
-                using (var fPct = new Font(fn, 16, FontStyle.Bold, GraphicsUnit.Pixel))
-                using (var fLabel = new Font(fn, 10, FontStyle.Regular, GraphicsUnit.Pixel))
-                using (var fSub = new Font(fn, 9, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var fPct = new Font(fn, 19, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var fLabel = new Font(fn, 12, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var fSub = new Font(fn, 11, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var sf = new StringFormat())
+                using (var percentBrush = new SolidBrush(Color.White))
+                using (var labelBrush = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
+                using (var resetBrush = new SolidBrush(Color.FromArgb(198, 255, 255, 255)))
                 {
                     sf.Alignment = StringAlignment.Center;
                     sf.LineAlignment = StringAlignment.Near;
@@ -1175,10 +1216,13 @@ namespace AgentWidget
                         float cx = x + ColW / 2, cy = PadY + RingD / 2;
                         float rad = (RingD - LineW) / 2;
                         var rect = new RectangleF(cx - rad, cy - rad, rad * 2, rad * 2);
-                        using (var track = new Pen(Color.FromArgb(33, 255, 255, 255), LineW)) g.DrawEllipse(track, rect);
+                        bool low = r.Pct < 20;
+                        Color trackColor = low && r.Color == Model.AgyLavender
+                            ? Color.FromArgb(110, Model.LowRed) : Color.FromArgb(33, 255, 255, 255);
+                        using (var track = new Pen(trackColor, LineW)) g.DrawEllipse(track, rect);
                         if (r.Pct != null && r.Pct.Value > 0.2)
                         {
-                            Color tint = r.Pct.Value <= 20 ? Model.LowRed : r.Color;
+                            Color tint = low ? Model.LowRed : r.Color;
                             using (var pen = new Pen(tint, LineW))
                             {
                                 pen.StartCap = LineCap.Round;
@@ -1191,26 +1235,19 @@ namespace AgentWidget
 
                         float ty = PadY + RingD + 4;
                         string pctText = r.Pct == null ? "—" : ((int)Math.Round(r.Pct.Value)) + "%";
-                        using (var b = new SolidBrush(Color.White)) g.DrawString(pctText, fPct, b, new RectangleF(x - 2, ty, ColW + 4, 22), sf);
-                        ty += 22;
-                        using (var b = new SolidBrush(Color.FromArgb(158, 255, 255, 255))) g.DrawString(r.Label, fLabel, b, new RectangleF(x - 2, ty, ColW + 4, 14), sf);
-                        ty += 15;
-                        using (var b = new SolidBrush(Color.FromArgb(107, 255, 255, 255))) g.DrawString(r.Sub ?? "", fSub, b, new RectangleF(x - 2, ty, ColW + 4, 13), sf);
+                        g.DrawString(pctText, fPct, percentBrush, new RectangleF(x, ty, ColW, PercentH), sf);
+                        ty += PercentH;
+                        g.DrawString(r.Label, fLabel, labelBrush, new RectangleF(x, ty, ColW, LabelH), sf);
+                        ty += LabelH;
+                        g.DrawString(r.Sub, fSub, resetBrush, new RectangleF(x, ty, ColW, ResetH), sf);
 
                         x += ColW + Gap;
-                        if (i == 0 && r.Id == "pc" && rings.Count > 1)
-                        {
-                            float sh = 70, sy = PadY + (size.Height - PadY * 2 - sh) / 2;
-                            using (var b = new SolidBrush(Color.FromArgb(26, 255, 255, 255))) g.FillRectangle(b, x, sy, 0.6f, sh);
-                            x += 0.5f + Gap;
-                        }
                     }
                 }
             }
             return bmp;
         }
 
-        // 图标全部用线条画，不依赖系统字体里有没有这个符号
         static void DrawIcon(Graphics g, string icon, float cx, float cy)
         {
             var st = g.Save();
@@ -1243,22 +1280,8 @@ namespace AgentWidget
                             g.FillPath(brush, p);
                         }
                         break;
-                    case "codex":    // </>
-                        pen.Width = 1.7f;
-                        g.DrawLines(pen, new[] { new PointF(-4.5f, -4.5f), new PointF(-9, 0), new PointF(-4.5f, 4.5f) });
-                        g.DrawLines(pen, new[] { new PointF(4.5f, -4.5f), new PointF(9, 0), new PointF(4.5f, 4.5f) });
-                        g.DrawLine(pen, 1.8f, -6, -1.8f, 6);
-                        break;
-                    case "bolt":     // 闪电（充电中）
-                        g.FillPolygon(brush, new[] {
-                            new PointF(1.8f, -9), new PointF(-5.5f, 1.2f), new PointF(-0.6f, 1.2f),
-                            new PointF(-1.8f, 9), new PointF(5.5f, -1.2f), new PointF(0.6f, -1.2f) });
-                        break;
-                    default:         // 笔记本电脑
-                        pen.Width = 1.6f;
-                        using (var p = RoundRect(new RectangleF(-7.5f, -6.5f, 15, 10), 1.6f)) g.DrawPath(pen, p);
-                        pen.Width = 1.9f;
-                        g.DrawLine(pen, -10, 6, 10, 6);
+                    case "codex":
+                        g.DrawImage(OpenAIBlossom, new RectangleF(-18, -18, 36, 36));
                         break;
                 }
             }
@@ -1269,13 +1292,18 @@ namespace AgentWidget
     // ===================== 桌面窗口（分层窗口：圆角 + 半透明） =====================
     class WidgetForm : Form
     {
+        const string WindowSettingsFile = "windows_settings.json";
         const int WS_EX_LAYERED = 0x80000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000;
         const int WM_WINDOWPOSCHANGING = 0x46, WM_MOUSEACTIVATE = 0x21, WM_EXITSIZEMOVE = 0x232, WM_NCLBUTTONDOWN = 0xA1, WM_DISPLAYCHANGE = 0x7E;
+        const int WM_DPICHANGED = 0x02E0;
         const int SWP_NOZORDER = 0x4, SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
         static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
         [StructLayout(LayoutKind.Sequential)]
         struct WINDOWPOS { public IntPtr hwnd, hwndInsertAfter; public int x, y, cx, cy, flags; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int left, top, right, bottom; }
         [StructLayout(LayoutKind.Sequential)]
         struct POINT { public int x, y; public POINT(int x, int y) { this.x = x; this.y = y; } }
         [StructLayout(LayoutKind.Sequential)]
@@ -1291,6 +1319,7 @@ namespace AgentWidget
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
         [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pprSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, int flags);
+        [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
         [DllImport("user32.dll")] static extern bool ReleaseCapture();
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
@@ -1299,16 +1328,27 @@ namespace AgentWidget
         System.Threading.Timer fetchTimer;
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly string posFile = Path.Combine(Store.Dir, "windows_position.txt");
+        bool keepOnTop = object.Equals(Json.Get(Store.Load(WindowSettingsFile), "topmost"), true);
         float scale = 1;
         int lastWidth = -1;
 
         public WidgetForm()
         {
             FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             Text = "AgentWidget";
             menu.Items.Add("立即刷新", null, delegate { ThreadPool.QueueUserWorkItem(delegate { fetcher.Run(true); Redraw(); }); });
+            var topmostItem = new ToolStripMenuItem("置顶") { CheckOnClick = true, Checked = keepOnTop };
+            topmostItem.Click += delegate
+            {
+                keepOnTop = topmostItem.Checked;
+                ApplyWindowOrder();
+                try { Store.Save(WindowSettingsFile, new Dictionary<string, object> { { "topmost", keepOnTop } }); }
+                catch (Exception ex) { Fetcher.Log("保存置顶设置失败：" + ex.Message); }
+            };
+            menu.Items.Add(topmostItem);
             menu.Items.Add("退出小组件", null, delegate { Close(); });
         }
 
@@ -1325,7 +1365,7 @@ namespace AgentWidget
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
-            using (var g = CreateGraphics()) scale = g.DpiX / 96f;
+            scale = WindowScale();
             var rings = Model.Build();
             SizeF ls = Renderer.LogicalSize(rings);
             int w = (int)Math.Ceiling(ls.Width * scale), h = (int)Math.Ceiling(ls.Height * scale);
@@ -1336,19 +1376,36 @@ namespace AgentWidget
                 var t = File.ReadAllText(posFile).Split(',');
                 var saved = new Point(int.Parse(t[0]), int.Parse(t[1]));
                 foreach (var s in Screen.AllScreens)
-                    if (s.WorkingArea.Contains(saved)) { pos = saved; break; }   // 显示器拔掉了就回到默认位置
+                {
+                    Rectangle area = s.WorkingArea;
+                    if (!area.Contains(saved)) continue;
+                    pos = new Point(Math.Min(saved.X, Math.Max(area.Left, area.Right - w)),
+                        Math.Min(saved.Y, Math.Max(area.Top, area.Bottom - h)));
+                    break;
+                }
             }
             catch { }
-            Bounds = new Rectangle(pos, new Size(w, h));
             lastWidth = w;
+            Bounds = new Rectangle(pos, new Size(w, h));
             Redraw();
-            SendToBack2();
+            ApplyWindowOrder();
 
             uiTimer.Interval = 5000;   // 每 5 秒重读一次数据（倒计时、电量）
             uiTimer.Tick += delegate { Redraw(); };
             uiTimer.Start();
             // 每分钟查一次额度（各接口自己还会控制频率），在后台线程里跑，不卡界面
             fetchTimer = new System.Threading.Timer(delegate { fetcher.Run(false); Redraw(); }, null, 0, 60000);
+        }
+
+        float WindowScale()
+        {
+            try
+            {
+                uint dpi = GetDpiForWindow(Handle);
+                if (dpi > 0) return dpi / 96f;
+            }
+            catch (EntryPointNotFoundException) { }
+            using (var g = CreateGraphics()) return g.DpiX / 96f;
         }
 
         void Redraw()
@@ -1395,9 +1452,9 @@ namespace AgentWidget
             }
         }
 
-        void SendToBack2()
+        void ApplyWindowOrder()
         {
-            SetWindowPos(Handle, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(Handle, keepOnTop ? HWND_TOPMOST : HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
 
         void SavePosition()
@@ -1432,11 +1489,14 @@ namespace AgentWidget
             switch (m.Msg)
             {
                 case WM_WINDOWPOSCHANGING:
-                    // 永远待在最底层：在桌面图标之上、其他窗口之下
-                    var wp = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
-                    wp.hwndInsertAfter = HWND_BOTTOM;
-                    wp.flags &= ~SWP_NOZORDER;
-                    Marshal.StructureToPtr(wp, m.LParam, true);
+                    if (!keepOnTop)
+                    {
+                        // 未置顶时保持原有的桌面层级。
+                        var wp = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
+                        wp.hwndInsertAfter = HWND_BOTTOM;
+                        wp.flags &= ~SWP_NOZORDER;
+                        Marshal.StructureToPtr(wp, m.LParam, true);
+                    }
                     break;
                 case WM_MOUSEACTIVATE:
                     m.Result = new IntPtr(3);   // MA_NOACTIVATE：点它不会跑到最前面
@@ -1447,6 +1507,15 @@ namespace AgentWidget
                 case WM_DISPLAYCHANGE:
                     BeginInvoke(new MethodInvoker(Redraw));
                     break;
+                case WM_DPICHANGED:
+                    var rect = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+                    scale = (m.WParam.ToInt64() & 0xFFFF) / 96f;
+                    lastWidth = -1;
+                    SetWindowPos(Handle, IntPtr.Zero, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                    Redraw();
+                    m.Result = IntPtr.Zero;
+                    return;
             }
             base.WndProc(ref m);
         }
@@ -1462,6 +1531,7 @@ namespace AgentWidget
     static class Program
     {
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
 
         static Dictionary<string, object> Win(double used, double resetsAt)
         {
@@ -1496,6 +1566,11 @@ namespace AgentWidget
             g["updated"] = now; g["source"] = "demo"; g["model"] = "demo"; g["quota"] = q;
             Store.Save("gemini.json", g);
 
+            var agyQuota = new Dictionary<string, object>();
+            agyQuota["3p-5h"] = new Dictionary<string, object> { { "remaining_fraction", 0.90 } };
+            agyQuota["3p-weekly"] = Bucket(0.15, now + 86400 + 8 * 3600);
+            Store.Save("agy.json", new Dictionary<string, object> { { "updated", now }, { "source", "demo" }, { "quota", agyQuota } });
+
             var x = new Dictionary<string, object>();
             x["updated"] = now; x["source"] = "demo"; x["plan"] = "demo";
             x["five_hour"] = Win(35, now + 2 * 3600 + 10 * 60);
@@ -1521,7 +1596,7 @@ namespace AgentWidget
             }
             if (args.Length >= 1 && args[0] == "--clear-demo")
             {
-                foreach (string f in new[] { "claude.json", "gemini.json", "codex.json" })
+                foreach (string f in new[] { "claude.json", "gemini.json", "agy.json", "codex.json" })
                     if (Json.Str(Json.Get(Store.Load(f), "source")) == "demo")
                         try { File.Delete(Path.Combine(Store.Dir, f)); } catch { }
                 return;
@@ -1542,7 +1617,11 @@ namespace AgentWidget
             using (var mutex = new Mutex(true, "Local\\AgentWidget.Kai", out created))
             {
                 if (!created) return;   // 已经在运行了
-                try { SetProcessDPIAware(); } catch { }
+                try
+                {
+                    if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware();
+                }
+                catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
                 Application.EnableVisualStyles();
                 Application.Run(new WidgetForm());
             }

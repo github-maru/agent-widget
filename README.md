@@ -41,11 +41,12 @@ iPhone 版的 Claude 和 Codex 也可以**不用电脑，手机自己查**。
 
 | 圆环 | 意思 |
 | --- | --- |
-| 电量（绿色） | 电脑或手机的电量，充电时显示闪电。台式机没有电池就不显示 |
+| 电量（绿色） | Mac 或 iPhone 的电量，充电时显示闪电 |
 | Claude 5h（橙色） | Claude 每 5 小时的额度还剩多少 |
 | Claude 7天（橙色） | Claude 每周的额度还剩多少 |
 | Gemini 5h（蓝色） | Antigravity 里 Gemini 每 5 小时的额度还剩多少 |
 | Gemini 周（蓝色） | Antigravity 里 Gemini 每周的额度还剩多少 |
+| agy Claude 5h / 周（淡紫色，Windows） | Antigravity CLI 中 Claude 和 GPT 共享的 5 小时与每周剩余额度 |
 | Codex 5h（银灰） | Codex 每 5 小时的额度还剩多少 |
 | Codex 周（银灰） | Codex 每周的额度还剩多少 |
 
@@ -60,6 +61,7 @@ iPhone 版的 Claude 和 Codex 也可以**不用电脑，手机自己查**。
 - **Claude**：需要 Claude **Pro 或 Max 订阅**，并且在 **Claude Code** 里登录过一次（在终端里输入 `claude`，按提示登录）。
   Claude 网页版、桌面版和 Claude Code 用的是同一份额度，所以在哪里聊天都会算进去。
 - **Gemini**：需要安装并登录 **Antigravity 应用**，而且**用的时候 Antigravity 要开着**（数据是从它那里读的）。
+- **agy Claude（Windows）**：使用已登录的 Antigravity CLI（`agy` 1.5.22 或更新版本），通过 `agy usage --json` 查询。
 - **Codex（ChatGPT）**：需要用 **ChatGPT 账号**登录过 Codex，免费账号也可以。推荐用命令行版：装好后在终端里运行 `codex login`，按提示登录。
   🧪 **实验功能**：作者还没用真实账号测过 Codex 的额度。如果圆环一直不出现或数字不对，请按「常见问题」里的方法导出日志，发到 GitHub Issues。
 
@@ -213,7 +215,7 @@ iPhone 上的小组件有两种拿数据的方式，可以一起用：
 
 ## 只显示其中几家 / 调整顺序
 
-默认是自动的：哪家有数据就显示哪家，再加上电量。想自己决定显示哪几家、按什么顺序：
+默认自动显示有数据的额度。Mac 和 iPhone 也显示电量。Windows 上，`agy Claude` 在等待额度数据时显示“—”。
 
 **Mac**：打开“终端”，粘贴这行回车（按你想要的顺序写，`mac` 是电量，不想要就去掉）：
 
@@ -221,17 +223,17 @@ iPhone 上的小组件有两种拿数据的方式，可以一起用：
 echo '{"show": ["mac", "claude", "codex"]}' > ~/.agent-widget/config.json
 ```
 
-**Windows**：在开始菜单搜索 **PowerShell** 打开，粘贴这行回车（`pc` 是电量）：
+**Windows**：在开始菜单搜索 **PowerShell** 打开，粘贴这行回车：
 
 ```powershell
-'{"show": ["pc", "claude", "codex"]}' | Set-Content "$env:USERPROFILE\.agent-widget\config.json"
+'{"show": ["gemini", "agy", "codex"]}' | Set-Content "$env:USERPROFILE\.agent-widget\config.json"
 ```
 
 几秒后生效。想恢复自动，把 `.agent-widget` 文件夹里的 `config.json` 删掉就行。
 
 **iPhone**：长按小组件 → **编辑小组件** → **Parameter** 一栏填名字，用空格隔开，比如 `iphone claude codex`，或者只填 `codex`。清空就恢复自动。
 
-能填的名字：`claude`、`gemini`、`codex`，以及电量（Mac 填 `mac`，Windows 填 `pc`，iPhone 填 `iphone`）。
+能填的名字有 `claude`、`gemini`、`codex`。Windows 可用 `agy` 显示 agy Claude，Mac 用 `mac` 显示电量，iPhone 用 `iphone` 显示电量。
 
 ---
 
@@ -258,7 +260,7 @@ Claude Code 的登录会隔一段时间过期。在终端里打开一次 `claude
 
 **多久更新一次？**
 
-Claude 和 Codex 最多每 2 分钟查一次（太频繁会被限制），Gemini 大约每分钟一次。电脑睡眠时不查。
+Claude 和 Codex 最多每 2 分钟查一次（太频繁会被限制），Gemini 大约每分钟一次，agy Claude 每 5 分钟查一次。电脑睡眠时不查。
 
 **小组件挡住了别的东西**
 
@@ -315,3 +317,5 @@ Claude 和 Codex 最多每 2 分钟查一次（太频繁会被限制），Gemini
 ## 许可
 
 MIT，随便用，保留署名即可。作者：Kai
+
+用于标识 Codex 的 Blossom 标志归 OpenAI 所有。标志文件来自 [OpenAI 品牌指南](https://openai.com/brand/)，其使用遵循该指南。
